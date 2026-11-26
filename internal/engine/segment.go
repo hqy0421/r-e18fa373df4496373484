@@ -128,6 +128,16 @@ func (s *segment) sync() error {
 	if err := s.flush(); err != nil {
 		return err
 	}
+	if hook := testSegmentSyncHook; hook != nil {
+		// Test-only injection point for "fsync failed after the bytes
+		// reached the page cache". Always nil in production builds. The
+		// hook runs after flush so the record is already readable via
+		// pread, mirroring the real failure shape (the write is visible
+		// in-process but durability is unconfirmed).
+		if err := hook(s.id); err != nil {
+			return err
+		}
+	}
 	return fullSync(s.file)
 }
 

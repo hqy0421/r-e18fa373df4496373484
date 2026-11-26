@@ -134,6 +134,7 @@ a connection.
 |  `3` | Server returned `BAD_REQUEST` or `INTERNAL`.                                                   |
 |  `4` | `NOT_FOUND` (only `get` returns this from a successful round trip).                            |
 |  `5` | Server returned `OVERLOAD` or `CLOSED` (back off and retry).                                   |
+|  `6` | `DURABILITY_UNCERTAIN`: a `--durable` write was appended and is visible, but its sync failed — the durable result is unknown. |
 
 All non-zero exits write a human-readable diagnostic to **stderr**.
 
@@ -215,14 +216,15 @@ Write a single key.
 ### Synopsis
 
 ```
-little-db put [global flags] [--key-hex] [--value-hex] KEY VALUE
-little-db put [global flags] [--key-hex] --value-stdin KEY < FILE
+little-db put [global flags] [--durable] [--key-hex] [--value-hex] KEY VALUE
+little-db put [global flags] [--durable] [--key-hex] --value-stdin KEY < FILE
 ```
 
 ### Flags
 
 | Flag            | Meaning                                                                               |
 | --------------- | ------------------------------------------------------------------------------------- |
+| `--durable`     | Require durable confirmation: the server reports success only after the segment holding the record has been synced. Without it, the server's default confirmation semantics apply. On sync failure the write is still applied and visible, but the command exits `6` (`DURABILITY_UNCERTAIN`). |
 | `--key-hex`     | Treat `KEY` as a hex string and decode it.                                            |
 | `--value-hex`   | Treat `VALUE` as a hex string and decode it. Mutually exclusive with `--value-stdin`. |
 | `--value-stdin` | Read `VALUE` bytes from stdin (raw, no decoding). Omit the `VALUE` positional.        |
@@ -243,6 +245,10 @@ little-db put --key-hex 010203 hello
 
 # Stream a large value from a file.
 little-db put user:42 --value-stdin < user.json
+
+# Must-persist config: success is reported only after the segment syncs.
+# A failed sync exits 6 rather than printing a false OK.
+little-db put --durable config:feature-flag on
 ```
 
 ---
@@ -288,14 +294,15 @@ Tombstone one key. Returns `0` whether or not the key existed (idempotent).
 ### Synopsis
 
 ```
-little-db delete [global flags] [--key-hex] KEY
+little-db delete [global flags] [--durable] [--key-hex] KEY
 ```
 
 ### Flags
 
-| Flag        | Meaning                                    |
-| ----------- | ------------------------------------------ |
-| `--key-hex` | Treat `KEY` as a hex string and decode it. |
+| Flag        | Meaning                                                                                                                                                                                                        |
+| ----------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `--durable` | Require durable confirmation for the tombstone (see `put --durable`). On sync failure the delete is already applied in the engine's visible state, but the command exits `6` (`DURABILITY_UNCERTAIN`).        |
+| `--key-hex` | Treat `KEY` as a hex string and decode it.                                                                                                                                                                     |
 
 ### Output
 
@@ -395,7 +402,7 @@ Either every entry lands or none do.
 ### Synopsis
 
 ```
-little-db batch [global flags] [--plain] (- | FILE)
+little-db batch [global flags] [--durable] [--plain] (- | FILE)
 ```
 
 The positional is the input source: `-` for stdin, or a path. Either
@@ -417,9 +424,10 @@ Encoding of `key` and `value`:
 
 ### Flags
 
-| Flag      | Meaning                                                     |
-| --------- | ----------------------------------------------------------- |
-| `--plain` | Interpret `key`/`value` as literal UTF-8 instead of base64. |
+| Flag        | Meaning                                                                                                                                                                            |
+| ----------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `--durable` | Require durable confirmation for the whole fat record: success is reported only after its segment syncs. On sync failure the batch is already applied and visible, but the command exits `6` (`DURABILITY_UNCERTAIN`). |
+| `--plain`   | Interpret `key`/`value` as literal UTF-8 instead of base64.                                                                                                                        |
 
 ### Validation
 

@@ -11,6 +11,8 @@
 //	3  remote BAD_REQUEST or INTERNAL
 //	4  remote NOT_FOUND (Get / Delete returning a missing key)
 //	5  remote OVERLOAD or CLOSED
+//	6  remote DURABILITY_UNCERTAIN (a --durable write was appended and
+//	   visible, but its sync failed; the durable result is unknown)
 //
 // The package keeps an internal `run(args, stdin, stdout, stderr) int`
 // entry point so end-to-end tests can drive the CLI in-process without
@@ -33,12 +35,13 @@ import (
 )
 
 const (
-	exitOK         = 0
-	exitTransport  = 1
-	exitUsage      = 2
-	exitRemoteBad  = 3
-	exitNotFound   = 4
-	exitOverloaded = 5
+	exitOK                  = 0
+	exitTransport           = 1
+	exitUsage               = 2
+	exitRemoteBad           = 3
+	exitNotFound            = 4
+	exitOverloaded          = 5
+	exitDurabilityUncertain = 6
 
 	defaultAddr           = "127.0.0.1:4242"
 	defaultDialTimeout    = 5 * time.Second

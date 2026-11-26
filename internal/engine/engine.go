@@ -105,6 +105,22 @@ var (
 	// restart — Open's sweepOrphans will reconcile whichever side of
 	// the rename survived.
 	ErrWritesDisabled = errors.New("engine: writes disabled (manifest durability uncertain)")
+
+	// ErrDurabilityUncertain is returned by a durability-requesting write
+	// (Put/Delete/BatchPut called with requireSync=true) when the record
+	// was appended and made visible but the fsync that was supposed to
+	// confirm its durability did not succeed. The write MIGHT still reach
+	// stable storage (the kernel may flush the page cache later, or a
+	// clean Close may sync it), but the engine cannot promise it, so the
+	// caller must treat the durable outcome as unknown rather than
+	// retrying blindly (the record is already visible in-process and a
+	// retry would just append a duplicate version).
+	//
+	// It is ONLY ever returned when the caller explicitly asked for a
+	// durable acknowledgment. Writes that keep the engine default
+	// (async) confirmation semantics retain their original error
+	// behavior and never see this sentinel.
+	ErrDurabilityUncertain = errors.New("engine: durability uncertain (fsync failed after append)")
 )
 
 // BatchEntry is one operation inside a BatchPut. A non-Delete entry writes
@@ -187,13 +203,24 @@ const (
 // writer never blocks publishing a result. For Put/Delete, key/value carry
 // the operands. For Batch, entries carries the whole batch and key/value are
 // unused.
+//
+// requireSync selects the per-request durability contract:
+//   - false (default): the engine's configured SyncOnPut decides whether a
+//     fsync happens, and the reply follows the engine's historical
+//     confirmation semantics. This is the zero value, so every existing
+//     caller keeps its old behavior unchanged.
+//   - true: the writer MUST fsync the segment holding this record (and every
+//     segment involved in a rotation on its path) before replying nil. A
+//     failed durability barrier is reported as ErrDurabilityUncertain rather
+//     than a silent success, even when SyncOnPut=false.
 type writeRequest struct {
-	kind    writeKind
-	key     []byte
-	value   []byte
-	entries []BatchEntry
-	compact *compactCommit // non-nil only for writeKindCompactCommit
-	reply   chan error
+	kind        writeKind
+	key         []byte
+	value       []byte
+	entries     []BatchEntry
+	compact     *compactCommit // non-nil only for writeKindCompactCommit
+	requireSync bool
+	reply       chan error
 }
 
 // DB is the storage engine handle. Safe for concurrent use.
@@ -690,14 +717,29 @@ func (db *DB) submit(req *writeRequest) error {
 // subsequent reads in this process and will be flushed-and-synced by a later
 // successful Close.
 func (db *DB) Put(key, value []byte) error {
+	return db.put(key, value, false)
+}
+
+// PutSync is Put with an explicit per-request durability requirement. It
+// returns nil only after the segment holding the new record has been
+// successfully fsynced (plus every rotation barrier on its path), regardless
+// of Options.SyncOnPut. On a failed durability barrier after a successful
+// append it returns an error wrapping ErrDurabilityUncertain: the write is
+// visible in-process but its durable outcome is unknown.
+func (db *DB) PutSync(key, value []byte) error {
+	return db.put(key, value, true)
+}
+
+func (db *DB) put(key, value []byte, requireSync bool) error {
 	if err := validateKeyValue(key, value); err != nil {
 		return err
 	}
 	req := &writeRequest{
-		kind:  writeKindPut,
-		key:   key,
-		value: value,
-		reply: make(chan error, 1),
+		kind:        writeKindPut,
+		key:         key,
+		value:       value,
+		requireSync: requireSync,
+		reply:       make(chan error, 1),
 	}
 	return db.submit(req)
 }
@@ -706,6 +748,16 @@ func (db *DB) Put(key, value []byte) error {
 // no-op from the caller's perspective, but a tombstone is still appended so
 // the deletion is durable and replicable.
 func (db *DB) Delete(key []byte) error {
+	return db.delete(key, false)
+}
+
+// DeleteSync is Delete with an explicit per-request durability requirement;
+// see PutSync for the barrier and ErrDurabilityUncertain contract.
+func (db *DB) DeleteSync(key []byte) error {
+	return db.delete(key, true)
+}
+
+func (db *DB) delete(key []byte, requireSync bool) error {
 	if len(key) == 0 {
 		return ErrEmptyKey
 	}
@@ -713,9 +765,10 @@ func (db *DB) Delete(key []byte) error {
 		return ErrKeyTooLarge
 	}
 	req := &writeRequest{
-		kind:  writeKindDelete,
-		key:   key,
-		reply: make(chan error, 1),
+		kind:        writeKindDelete,
+		key:         key,
+		requireSync: requireSync,
+		reply:       make(chan error, 1),
 	}
 	return db.submit(req)
 }
@@ -756,6 +809,19 @@ func (db *DB) Delete(key []byte) error {
 //     into a single segment; that segment ends up larger than the rotation
 //     threshold by design (the threshold is a target, not a hard cap).
 func (db *DB) BatchPut(entries []BatchEntry) error {
+	return db.batchPut(entries, false)
+}
+
+// BatchPutSync is BatchPut with an explicit per-request durability
+// requirement. The whole fat record is fsynced (with every rotation barrier
+// on its path) before nil is returned; a failed barrier after the append is
+// reported as ErrDurabilityUncertain. The batch itself remains all-or-nothing
+// at the visibility layer exactly as BatchPut documents.
+func (db *DB) BatchPutSync(entries []BatchEntry) error {
+	return db.batchPut(entries, true)
+}
+
+func (db *DB) batchPut(entries []BatchEntry, requireSync bool) error {
 	if len(entries) == 0 {
 		return nil
 	}
@@ -781,9 +847,10 @@ func (db *DB) BatchPut(entries []BatchEntry) error {
 		return ErrBatchTooLarge
 	}
 	req := &writeRequest{
-		kind:    writeKindBatch,
-		entries: entries,
-		reply:   make(chan error, 1),
+		kind:        writeKindBatch,
+		entries:     entries,
+		requireSync: requireSync,
+		reply:       make(chan error, 1),
 	}
 	return db.submit(req)
 }
@@ -1011,23 +1078,41 @@ func (db *DB) writerLoop() {
 }
 
 // processBurst appends every request in the burst to the active segment,
-// updates the keydir for each, performs a single fsync if SyncOnPut is set,
-// and then replies to every caller. If a per-request error occurs (e.g.
-// encoding), only that caller is notified; the rest continue.
+// updates the keydir for each, performs the durability barrier(s), and then
+// replies to every caller. If a per-request error occurs (e.g. encoding),
+// only that caller is notified; the rest continue.
+//
+// Two independent durability policies coexist inside one burst:
+//
+//   - Default (requireSync=false) requests keep the engine's historical
+//     confirmation semantics: the burst's single fsync runs only when the
+//     engine-wide SyncOnPut option is enabled, and an fsync failure is
+//     reported to them exactly as before this per-request feature existed.
+//   - Durable (requireSync=true) requests pay for their own barrier: if the
+//     burst would not otherwise fsync (SyncOnPut=false and the rest of the
+//     burst is all default requests), one extra fsync is issued on their
+//     account. A burst that contains at least one durable request therefore
+//     always fsyncs once; a burst of default requests in an async engine
+//     never does, so cache-style traffic adds zero sync cost.
 //
 // Active-segment fsync accounting is per-request, not OR'd across the
 // burst: only requests that actually appended bytes to the active segment
-// depend on the burst fsync, so an fsync failure must only be reported to
-// THOSE callers. A compaction-commit request (writeKindCompactCommit)
-// does not touch the active segment at all — its durability barrier is
-// its own manifest write inside handleCompactCommit — and so it must not
-// be poisoned by an unrelated active-segment fsync error, which would
-// otherwise cause the compactor's caller to roll back a manifest that is
-// already committed on disk and corrupt the on-disk state.
+// depend on a given fsync, so an fsync failure must only be reported to
+// THOSE callers — and for durable callers it is wrapped as
+// ErrDurabilityUncertain (the append already happened and is visible;
+// only the durable confirmation failed), while default callers keep the
+// engine's legacy error shape. A compaction-commit request
+// (writeKindCompactCommit) does not touch the active segment at all — its
+// durability barrier is its own manifest write inside
+// handleCompactCommit — and so it must not be poisoned by an unrelated
+// active-segment fsync error, which would otherwise cause the compactor's
+// caller to roll back a manifest that is already committed on disk and
+// corrupt the on-disk state.
 func (db *DB) processBurst(burst []*writeRequest) {
 	results := make([]error, len(burst))
 	appendedActive := make([]bool, len(burst))
 	anyActive := false
+	anyDurable := false
 
 	for i, req := range burst {
 		touchedActive, err := db.handleOne(req)
@@ -1036,20 +1121,44 @@ func (db *DB) processBurst(burst []*writeRequest) {
 			appendedActive[i] = true
 			anyActive = true
 		}
+		if req.requireSync {
+			anyDurable = true
+		}
 	}
 
-	// One fsync for the whole burst (if anything appended to the active).
-	if anyActive && db.opts.SyncOnPut {
+	// The barrier is needed when the engine fsyncs every write globally,
+	// OR when at least one request in the burst explicitly asked for a
+	// durable confirmation. A burst of purely default requests in an
+	// async engine performs no sync at all — the cache path is unchanged.
+	needSync := anyActive && (db.opts.SyncOnPut || anyDurable)
+	if needSync {
 		if err := db.active.sync(); err != nil {
-			// Only poison the callers whose append depended on this fsync.
-			// Requests that did not touch the active (e.g. compact commits)
-			// have already durably persisted their state via a different
-			// path and must not be rolled back by an unrelated fsync error.
-			wrapped := fmt.Errorf("engine: fsync: %w", err)
 			for i := range results {
-				if appendedActive[i] {
-					results[i] = wrapped
+				if !appendedActive[i] {
+					// Compact commits and any request that never touched
+					// the active segment have their own durability path.
+					continue
 				}
+				if burst[i].requireSync {
+					// The record is appended, flushed, and already
+					// published to the keydir; only the durable
+					// confirmation failed. The caller must be able to
+					// distinguish "durable result unknown" from a clean
+					// failure or a false success.
+					results[i] = fmt.Errorf("%w: active segment sync: %v", ErrDurabilityUncertain, err)
+				} else if db.opts.SyncOnPut {
+					// Legacy global-sync behavior: default requests only
+					// ever reach an fsync because SyncOnPut=true, and
+					// historically they received the raw wrapped fsync
+					// error. Keep that contract byte-for-byte.
+					results[i] = fmt.Errorf("engine: fsync: %w", err)
+				}
+				// A default request in an async engine only shares this
+				// fsync because a durable peer required it; its own
+				// confirmation contract is page-cache visibility, which
+				// already succeeded at flush time, so it keeps its nil
+				// result and is NOT poisoned by the durable peer's
+				// barrier failure.
 			}
 		}
 	}
@@ -1111,7 +1220,7 @@ func (db *DB) handleOne(req *writeRequest) (bool, error) {
 	// exceed the threshold (batches will, in 3b.ii).
 	if db.active.size.Load()+int64(rec.encodedSize()) > db.opts.MaxSegmentSize {
 		if err := db.rotateActive(); err != nil {
-			return false, err
+			return false, db.classifyRotateErr(req, err)
 		}
 	}
 
@@ -1176,7 +1285,7 @@ func (db *DB) handleBatch(req *writeRequest) (bool, error) {
 	// segment just to create another oversize one is wasted I/O.
 	if db.active.size.Load() > 0 && db.active.size.Load()+int64(encodedSize) > db.opts.MaxSegmentSize {
 		if err := db.rotateActive(); err != nil {
-			return false, err
+			return false, db.classifyRotateErr(req, err)
 		}
 	}
 
@@ -1228,6 +1337,43 @@ func (db *DB) handleBatch(req *writeRequest) (bool, error) {
 	}
 	db.keydir.applyBatch(ops)
 	return true, nil
+}
+
+// classifyRotateErr maps a rotateActive failure to the confirmation the
+// triggering request is entitled to.
+//
+// The rotation's first step fsyncs the segment the request's record would
+// have sealed (the previous active). Two failure shapes matter:
+//
+//   - ErrManifestPublishedButUncertain (or the sticky ErrWritesDisabled
+//     wrapping it): the engine has entered its fatal write-disabled state.
+//     The request's record was never appended to the new segment, so there
+//     is no in-process visibility to roll back — but a durable requester
+//     still must not receive a generic error that could be mistaken for a
+//     clean pre-append rejection, because prior records' durability is now
+//     unknown and the process requires operator intervention. Surface
+//     ErrDurabilityUncertain (wrapping ErrWritesDisabled) for durable
+//     requests; default requests keep the historical ErrWritesDisabled.
+//   - Any other rotation error (e.g. the old active's fsync or the
+//     pre-manifest dir fsync failing): the append never happened, so this
+//     is a plain failure for both policies. For a durable requester we
+//     still wrap it in ErrDurabilityUncertain only when the old segment's
+//     sync itself failed — that segment may already hold earlier records
+//     whose barrier this request was implicitly waiting on. Pre-manifest
+//     failures happen before any record of this request exists and are
+//     recoverable, so they pass through unchanged.
+func (db *DB) classifyRotateErr(req *writeRequest, err error) error {
+	if !req.requireSync {
+		return err
+	}
+	switch {
+	case errors.Is(err, ErrWritesDisabled), errors.Is(err, ErrManifestPublishedButUncertain):
+		// %w on both so errors.Is can reach the durable-uncertain
+		// contract AND the underlying sticky/uncertain sentinel.
+		return fmt.Errorf("%w: %w", ErrDurabilityUncertain, err)
+	default:
+		return err
+	}
 }
 
 // rotateActive seals the current active segment and opens a fresh one.

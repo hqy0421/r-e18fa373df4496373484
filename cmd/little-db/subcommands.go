@@ -174,6 +174,14 @@ func classifyErr(err error, stderr io.Writer) int {
 		fmt.Fprintln(stderr, "little-db: not found")
 		return exitNotFound
 	}
+	if errors.Is(err, client.ErrDurabilityUncertain) {
+		// The write was appended and is visible on the server, but the
+		// requested sync failed. Distinct exit code so scripts can tell
+		// "durable result unknown" apart from a hard remote failure; the
+		// wrapped RemoteError carries the server's diagnostic detail.
+		fmt.Fprintf(stderr, "little-db: durability uncertain (write visible, sync unconfirmed): %v\n", err)
+		return exitDurabilityUncertain
+	}
 	var re *wire.RemoteError
 	if errors.As(err, &re) {
 		fmt.Fprintf(stderr, "little-db: server returned %s: %s\n",
@@ -185,6 +193,8 @@ func classifyErr(err error, stderr io.Writer) int {
 			return exitRemoteBad
 		case wire.StatusOverload, wire.StatusClosed:
 			return exitOverloaded
+		case wire.StatusDurabilityUncertain:
+			return exitDurabilityUncertain
 		default:
 			return exitRemoteBad
 		}
@@ -217,6 +227,8 @@ func statusName(s wire.Status) string {
 		return "CLOSED"
 	case wire.StatusOverload:
 		return "OVERLOAD"
+	case wire.StatusDurabilityUncertain:
+		return "DURABILITY_UNCERTAIN"
 	default:
 		return fmt.Sprintf("status(0x%02x)", uint8(s))
 	}
@@ -277,6 +289,8 @@ func runPut(args []string, stdin io.Reader, stderr io.Writer) int {
 	co := registerConnFlags(fs)
 	keyHex := fs.Bool("key-hex", false, "treat KEY positional as hex")
 	valHex := fs.Bool("value-hex", false, "treat VALUE positional as hex")
+	durable := fs.Bool("durable", false,
+		"require durable confirmation: success is reported only after the holding segment is synced")
 	valStdin := fs.Bool("value-stdin", false,
 		"read VALUE bytes from stdin (raw, no decoding); when set, omit the VALUE positional")
 	if err := parseFlags(fs, args); err != nil {
@@ -330,7 +344,13 @@ func runPut(args []string, stdin io.Reader, stderr io.Writer) int {
 		return code
 	}
 	defer c.Close()
-	if code := classifyErr(c.Put(key, val), stderr); code != exitOK {
+	var writeErr error
+	if *durable {
+		writeErr = c.PutSync(key, val)
+	} else {
+		writeErr = c.Put(key, val)
+	}
+	if code := classifyErr(writeErr, stderr); code != exitOK {
 		return code
 	}
 	fmt.Fprintf(stderr, "OK put key=%d val=%d\n", len(key), len(val))
@@ -395,6 +415,8 @@ func runDelete(args []string, stderr io.Writer) int {
 	fs.SetOutput(stderr)
 	co := registerConnFlags(fs)
 	keyHex := fs.Bool("key-hex", false, "treat KEY positional as hex")
+	durable := fs.Bool("durable", false,
+		"require durable confirmation: success is reported only after the holding segment is synced")
 	if err := parseFlags(fs, args); err != nil {
 		return exitUsage
 	}
@@ -416,7 +438,13 @@ func runDelete(args []string, stderr io.Writer) int {
 		return code
 	}
 	defer c.Close()
-	if code := classifyErr(c.Delete(key), stderr); code != exitOK {
+	var deleteErr error
+	if *durable {
+		deleteErr = c.DeleteSync(key)
+	} else {
+		deleteErr = c.Delete(key)
+	}
+	if code := classifyErr(deleteErr, stderr); code != exitOK {
 		return code
 	}
 	fmt.Fprintf(stderr, "OK delete key=%d\n", len(key))
@@ -625,6 +653,8 @@ func runBatch(args []string, stdin io.Reader, stderr io.Writer) int {
 	co := registerConnFlags(fs)
 	plain := fs.Bool("plain", false,
 		"interpret key/value as literal JSON strings (UTF-8 only); default is base64 (binary-safe)")
+	durable := fs.Bool("durable", false,
+		"require durable confirmation: success is reported only after the segment holding the fat record is synced")
 	if err := parseFlags(fs, args); err != nil {
 		return exitUsage
 	}
@@ -732,7 +762,13 @@ func runBatch(args []string, stdin io.Reader, stderr io.Writer) int {
 		return code
 	}
 	defer c.Close()
-	if code := classifyErr(c.Batch(entries), stderr); code != exitOK {
+	var batchErr error
+	if *durable {
+		batchErr = c.BatchSync(entries)
+	} else {
+		batchErr = c.Batch(entries)
+	}
+	if code := classifyErr(batchErr, stderr); code != exitOK {
 		return code
 	}
 	fmt.Fprintf(stderr, "OK batch entries=%d\n", len(entries))

@@ -54,6 +54,16 @@ const (
 // key is a successful no-op per the engine contract.
 var ErrNotFound = errors.New("client: key not found")
 
+// ErrDurabilityUncertain reports that a durability-requesting write was
+// appended and made visible on the server, but the sync that was supposed
+// to confirm its durability failed. The durable result is unknown: the
+// write may still reach stable storage later, but the caller must not
+// treat it as confirmed durable. It wraps the *wire.RemoteError carrying
+// StatusDurabilityUncertain, so errors.Is(err, ErrDurabilityUncertain)
+// identifies the condition while errors.As still reaches the remote
+// error. Only PutSync / DeleteSync / BatchSync can return it.
+var ErrDurabilityUncertain = errors.New("client: durability uncertain")
+
 // Options configures Dial.
 type Options struct {
 	// DialTimeout caps how long Dial may block waiting for the TCP
@@ -179,13 +189,32 @@ func statusToErr(status wire.Status, body []byte) error {
 	if derr != nil {
 		return derr
 	}
-	return &wire.RemoteError{Status: status, Msg: msg}
+	remote := &wire.RemoteError{Status: status, Msg: msg}
+	if status == wire.StatusDurabilityUncertain {
+		// Preserve the concrete *wire.RemoteError via wrapping so callers
+		// can match either the sentinel (errors.Is) or the remote error
+		// (errors.As) depending on how much detail they need.
+		return fmt.Errorf("%w: %w", ErrDurabilityUncertain, remote)
+	}
+	return remote
 }
 
 // Put writes (key, value). Returns nil on success or a *wire.RemoteError
 // for any server-side failure.
 func (c *Client) Put(key, value []byte) error {
 	status, body, err := c.roundTripUnary(&wire.PutRequest{Key: key, Value: value})
+	if err != nil {
+		return err
+	}
+	return statusToErr(status, body)
+}
+
+// PutSync is Put with an explicit per-write durable confirmation. The
+// server reports success only after the segment holding the record has
+// been synced; a failed sync after a successful append comes back as an
+// error wrapping ErrDurabilityUncertain rather than a false success.
+func (c *Client) PutSync(key, value []byte) error {
+	status, body, err := c.roundTripUnary(&wire.PutRequest{Durable: true, Key: key, Value: value})
 	if err != nil {
 		return err
 	}
@@ -218,9 +247,29 @@ func (c *Client) Delete(key []byte) error {
 	return statusToErr(status, body)
 }
 
+// DeleteSync is Delete with an explicit per-write durable confirmation;
+// see PutSync for the ErrDurabilityUncertain contract.
+func (c *Client) DeleteSync(key []byte) error {
+	status, body, err := c.roundTripUnary(&wire.DeleteRequest{Durable: true, Key: key})
+	if err != nil {
+		return err
+	}
+	return statusToErr(status, body)
+}
+
 // Batch applies entries atomically.
 func (c *Client) Batch(entries []wire.BatchEntry) error {
 	status, body, err := c.roundTripUnary(&wire.BatchRequest{Entries: entries})
+	if err != nil {
+		return err
+	}
+	return statusToErr(status, body)
+}
+
+// BatchSync is Batch with an explicit durable confirmation for the whole
+// fat record; see PutSync for the ErrDurabilityUncertain contract.
+func (c *Client) BatchSync(entries []wire.BatchEntry) error {
+	status, body, err := c.roundTripUnary(&wire.BatchRequest{Durable: true, Entries: entries})
 	if err != nil {
 		return err
 	}

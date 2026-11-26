@@ -212,6 +212,15 @@ The SPEC §2 G1 compliance test exercises this end-to-end by
 `os.Exit(0)`-ing a subprocess mid-write and verifying every persisted
 record survives in the parent.
 
+For mixed cache-plus-config workloads, durability can be requested per
+write instead of globally: `little-db put --durable ...` (and
+`delete`/`batch --durable`, or `PutSync`/`DeleteSync`/`BatchSync` in the
+Go client) syncs only that write's holding segment, leaving ordinary
+traffic on the fast page-cache path. A sync failure after a successful
+append comes back as `DURABILITY_UNCERTAIN` (CLI exit code `6`) — the
+write stays visible but is never falsely confirmed durable. See
+[docs/ops.md](docs/ops.md) §3.
+
 ---
 
 ## Sizing

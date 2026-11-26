@@ -100,6 +100,16 @@ var testManifestPostRenameHook func(dir string) error
 // injection. Always nil in production builds.
 var testRotatePreManifestSyncHook func() error
 
+// testSegmentSyncHook, when non-nil, is invoked by segment.sync AFTER the
+// bufio buffer has been flushed to the kernel but BEFORE the real
+// fsync/F_FULLFSYNC. A non-nil return is reported as the sync error, so
+// tests can deterministically exercise the "record appended and visible
+// via pread, but the durability barrier failed" shape that a
+// requireSync request must surface as ErrDurabilityUncertain. The hook
+// receives the segment id so a test can fail only the specific segment
+// it cares about. Always nil in production builds.
+var testSegmentSyncHook func(segmentID uint32) error
+
 // manifestV1 is the on-disk schema. Keep it small and forward-compatible:
 // unknown fields are ignored by encoding/json, so adding fields later (e.g.
 // last-compaction timestamps) does not break older readers within v1.

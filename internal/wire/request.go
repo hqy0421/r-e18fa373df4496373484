@@ -14,10 +14,12 @@ type Request interface {
 	Op() Op
 }
 
-// PutRequest carries a PUT command.
+// PutRequest carries a PUT command. Durable requests a per-write durable
+// confirmation (see FlagDurable); the zero value keeps the server default.
 type PutRequest struct {
-	Key   []byte
-	Value []byte
+	Durable bool
+	Key     []byte
+	Value   []byte
 }
 
 func (*PutRequest) Op() Op { return OpPut }
@@ -29,9 +31,11 @@ type GetRequest struct {
 
 func (*GetRequest) Op() Op { return OpGet }
 
-// DeleteRequest carries a DELETE command.
+// DeleteRequest carries a DELETE command. Durable requests a per-write
+// durable confirmation (see FlagDurable).
 type DeleteRequest struct {
-	Key []byte
+	Durable bool
+	Key     []byte
 }
 
 func (*DeleteRequest) Op() Op { return OpDelete }
@@ -43,8 +47,10 @@ type BatchEntry struct {
 	Value  []byte
 }
 
-// BatchRequest carries a BATCH command.
+// BatchRequest carries a BATCH command. Durable requests a per-write
+// durable confirmation for the whole fat record (see FlagDurable).
 type BatchRequest struct {
+	Durable bool
 	Entries []BatchEntry
 }
 
@@ -85,17 +91,17 @@ func DecodeRequest(op Op, body []byte) (Request, error) {
 	case OpPut:
 		return decodePut(body)
 	case OpGet:
-		req, err := decodeKeyOnly(body, "GET")
+		_, req, err := decodeKeyOnly(body, "GET")
 		if err != nil {
 			return nil, err
 		}
 		return &GetRequest{Key: req}, nil
 	case OpDelete:
-		req, err := decodeKeyOnly(body, "DELETE")
+		durable, req, err := decodeKeyOnly(body, "DELETE")
 		if err != nil {
 			return nil, err
 		}
-		return &DeleteRequest{Key: req}, nil
+		return &DeleteRequest{Durable: durable, Key: req}, nil
 	case OpBatch:
 		return decodeBatch(body)
 	case OpReadKeyRange:
@@ -126,58 +132,100 @@ func ReadRequest(r io.Reader) (Request, error) {
 	return DecodeRequest(Op(tag), body)
 }
 
-func decodeKeyOnly(body []byte, opName string) ([]byte, error) {
-	if len(body) < 4 {
-		return nil, asProtocolErr("%s: truncated key_len header (have %d, want >=4)", opName, len(body))
+func decodeKeyOnly(body []byte, opName string) (durable bool, key []byte, err error) {
+	if len(body) < 1 {
+		return false, nil, asProtocolErr("%s: truncated flags byte (have 0, want >=1)", opName)
 	}
-	klen := binary.BigEndian.Uint32(body[0:4])
+	flags, err := decodeFlags(body[0], opName)
+	if err != nil {
+		return false, nil, err
+	}
+	rest := body[1:]
+	if len(rest) < 4 {
+		return false, nil, asProtocolErr("%s: truncated key_len header (have %d, want >=4)", opName, len(rest))
+	}
+	klen := binary.BigEndian.Uint32(rest[0:4])
 	if klen < 1 {
-		return nil, asProtocolErr("%s: empty key", opName)
+		return false, nil, asProtocolErr("%s: empty key", opName)
 	}
 	if klen > MaxKeyLen {
-		return nil, asProtocolErr("%s: key_len=%d exceeds max=%d", opName, klen, MaxKeyLen)
+		return false, nil, asProtocolErr("%s: key_len=%d exceeds max=%d", opName, klen, MaxKeyLen)
 	}
-	if uint64(len(body)) != 4+uint64(klen) {
-		return nil, asProtocolErr("%s: body length %d does not match key_len=%d (want %d)", opName, len(body), klen, 4+klen)
+	if uint64(len(rest)) != 4+uint64(klen) {
+		return false, nil, asProtocolErr("%s: body length %d does not match key_len=%d (want %d)", opName, len(rest), klen, 4+klen)
 	}
 	// Copy out so the caller doesn't depend on the lifetime of the
 	// frame buffer (the server reuses or releases it after decode).
-	key := make([]byte, klen)
-	copy(key, body[4:])
-	return key, nil
+	key = make([]byte, klen)
+	copy(key, rest[4:])
+	return flags&FlagDurable != 0, key, nil
+}
+
+// decodeFlags validates the u8 flags prefix of a write request. Only the
+// bits in flagMask are defined; any reserved bit set is a protocol error so
+// a newer client's request can never be silently downgraded.
+func decodeFlags(raw uint8, opName string) (uint8, error) {
+	if raw&^flagMask != 0 {
+		return 0, asProtocolErr("%s: unsupported flag bits 0x%02x (defined mask 0x%02x)", opName, raw&^flagMask, flagMask)
+	}
+	return raw, nil
+}
+
+// encodeFlags turns the request-level Durable bool into the wire flags byte.
+func encodeFlags(durable bool) uint8 {
+	if durable {
+		return FlagDurable
+	}
+	return 0
 }
 
 func decodePut(body []byte) (*PutRequest, error) {
-	if len(body) < 4 {
-		return nil, asProtocolErr("PUT: truncated key_len header (have %d, want >=4)", len(body))
+	if len(body) < 1 {
+		return nil, asProtocolErr("PUT: truncated flags byte (have 0, want >=1)")
 	}
-	klen := binary.BigEndian.Uint32(body[0:4])
+	flags, err := decodeFlags(body[0], "PUT")
+	if err != nil {
+		return nil, err
+	}
+	rest := body[1:]
+	if len(rest) < 4 {
+		return nil, asProtocolErr("PUT: truncated key_len header (have %d, want >=4)", len(rest))
+	}
+	klen := binary.BigEndian.Uint32(rest[0:4])
 	if klen < 1 {
 		return nil, asProtocolErr("PUT: empty key")
 	}
 	if klen > MaxKeyLen {
 		return nil, asProtocolErr("PUT: key_len=%d exceeds max=%d", klen, MaxKeyLen)
 	}
-	if uint64(len(body)) < 4+uint64(klen)+4 {
-		return nil, asProtocolErr("PUT: truncated before val_len (have %d, need >=%d)", len(body), 4+klen+4)
+	if uint64(len(rest)) < 4+uint64(klen)+4 {
+		return nil, asProtocolErr("PUT: truncated before val_len (have %d, need >=%d)", len(rest), 4+klen+4)
 	}
 	valLenOff := 4 + int(klen)
-	vlen := binary.BigEndian.Uint32(body[valLenOff : valLenOff+4])
+	vlen := binary.BigEndian.Uint32(rest[valLenOff : valLenOff+4])
 	if vlen > MaxValLen {
 		return nil, asProtocolErr("PUT: val_len=%d exceeds max=%d", vlen, MaxValLen)
 	}
 	want := 4 + uint64(klen) + 4 + uint64(vlen)
-	if uint64(len(body)) != want {
-		return nil, asProtocolErr("PUT: body length %d does not match (key_len=%d, val_len=%d, want %d)", len(body), klen, vlen, want)
+	if uint64(len(rest)) != want {
+		return nil, asProtocolErr("PUT: body length %d does not match (key_len=%d, val_len=%d, want %d)", len(rest), klen, vlen, want)
 	}
 	key := make([]byte, klen)
-	copy(key, body[4:4+klen])
+	copy(key, rest[4:4+klen])
 	val := make([]byte, vlen)
-	copy(val, body[valLenOff+4:])
-	return &PutRequest{Key: key, Value: val}, nil
+	copy(val, rest[valLenOff+4:])
+	return &PutRequest{Durable: flags&FlagDurable != 0, Key: key, Value: val}, nil
 }
 
 func decodeBatch(body []byte) (*BatchRequest, error) {
+	if len(body) < 1 {
+		return nil, asProtocolErr("BATCH: truncated flags byte (have 0, want >=1)")
+	}
+	flags, err := decodeFlags(body[0], "BATCH")
+	if err != nil {
+		return nil, err
+	}
+	body = body[1:]
 	if len(body) < 4 {
 		return nil, asProtocolErr("BATCH: truncated count header (have %d, want >=4)", len(body))
 	}
@@ -251,7 +299,7 @@ func decodeBatch(body []byte) (*BatchRequest, error) {
 	if off != len(remaining) {
 		return nil, asProtocolErr("BATCH: %d trailing bytes after %d entries", len(remaining)-off, count)
 	}
-	return &BatchRequest{Entries: entries}, nil
+	return &BatchRequest{Durable: flags&FlagDurable != 0, Entries: entries}, nil
 }
 
 func decodeReadKeyRange(body []byte) (*ReadKeyRangeRequest, error) {
@@ -311,17 +359,18 @@ func encodeRequestBody(req Request) ([]byte, error) {
 		if len(r.Value) > MaxValLen {
 			return nil, asProtocolErr("PUT: val_len=%d exceeds max=%d", len(r.Value), MaxValLen)
 		}
-		buf := make([]byte, 4+len(r.Key)+4+len(r.Value))
-		binary.BigEndian.PutUint32(buf[0:4], uint32(len(r.Key)))
-		copy(buf[4:], r.Key)
-		off := 4 + len(r.Key)
+		buf := make([]byte, 1+4+len(r.Key)+4+len(r.Value))
+		buf[0] = encodeFlags(r.Durable)
+		binary.BigEndian.PutUint32(buf[1:5], uint32(len(r.Key)))
+		copy(buf[5:], r.Key)
+		off := 5 + len(r.Key)
 		binary.BigEndian.PutUint32(buf[off:off+4], uint32(len(r.Value)))
 		copy(buf[off+4:], r.Value)
 		return buf, nil
 	case *GetRequest:
-		return encodeKeyOnly(r.Key, "GET")
+		return encodeKeyOnly(r.Key, "GET", false)
 	case *DeleteRequest:
-		return encodeKeyOnly(r.Key, "DELETE")
+		return encodeKeyOnly(r.Key, "DELETE", r.Durable)
 	case *BatchRequest:
 		return encodeBatch(r)
 	case *ReadKeyRangeRequest:
@@ -335,13 +384,14 @@ func encodeRequestBody(req Request) ([]byte, error) {
 	}
 }
 
-func encodeKeyOnly(key []byte, opName string) ([]byte, error) {
+func encodeKeyOnly(key []byte, opName string, durable bool) ([]byte, error) {
 	if err := checkKey(key, opName); err != nil {
 		return nil, err
 	}
-	buf := make([]byte, 4+len(key))
-	binary.BigEndian.PutUint32(buf[0:4], uint32(len(key)))
-	copy(buf[4:], key)
+	buf := make([]byte, 1+4+len(key))
+	buf[0] = encodeFlags(durable)
+	binary.BigEndian.PutUint32(buf[1:5], uint32(len(key)))
+	copy(buf[5:], key)
 	return buf, nil
 }
 
@@ -360,7 +410,7 @@ func encodeBatch(r *BatchRequest) ([]byte, error) {
 	// must fit alongside a 1-byte opcode in MaxFramePayload, hence the
 	// `MaxFramePayload - 1` ceiling.
 	const maxBody = uint64(MaxFramePayload) - 1
-	size := uint64(4) // u32 count
+	size := uint64(1 + 4) // u8 flags + u32 count
 	for i, e := range r.Entries {
 		if err := checkKey(e.Key, "BATCH"); err != nil {
 			return nil, asProtocolErr("BATCH entry %d: %s", i, err.Error())
@@ -381,8 +431,9 @@ func encodeBatch(r *BatchRequest) ([]byte, error) {
 		size += entrySize
 	}
 	buf := make([]byte, size)
-	binary.BigEndian.PutUint32(buf[0:4], uint32(len(r.Entries)))
-	off := 4
+	buf[0] = encodeFlags(r.Durable)
+	binary.BigEndian.PutUint32(buf[1:5], uint32(len(r.Entries)))
+	off := 5
 	for _, e := range r.Entries {
 		if e.Delete {
 			buf[off] = BatchOpDelete

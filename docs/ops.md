@@ -117,6 +117,28 @@ If you set `--sync-on-put=true`, expect single-key Put latency in the
 hardware). The compliance gate measures this; see `make
 compliance-heavy`.
 
+### Per-write durable confirmation
+
+A service that mixes temporary cache writes with must-persist config
+writes should leave `--sync-on-put=false` and request durability per
+write instead. On the wire, PUT/DELETE/BATCH carry a per-request flags
+byte; the CLI exposes it as `--durable` (`put`, `delete`, `batch`), and
+the Go client exposes `PutSync` / `DeleteSync` / `BatchSync`.
+
+- A durable request is acknowledged only after the segment holding its
+  record has synced. Ordinary requests in the same engine keep the
+  default page-cache confirmation; a burst with no durable request
+  performs no extra fsync, and a mixed burst shares one group-commit
+  sync rather than issuing one per record.
+- If that sync fails after the record reached the page cache, the write
+  is still applied and readable (it is not rolled back), but the durable
+  requester receives `DURABILITY_UNCERTAIN` instead of success — the CLI
+  exits `6`, the Go client returns an error wrapping
+  `client.ErrDurabilityUncertain`. Treat it as "durable result unknown":
+  reconcile or retry explicitly; never assume the write is durable, and
+  note that no requester in the same batch receives a false durable
+  success.
+
 ---
 
 ## 4. Compaction

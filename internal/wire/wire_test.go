@@ -143,16 +143,16 @@ func requestsEqual(a, b Request) bool {
 	switch ar := a.(type) {
 	case *PutRequest:
 		br, ok := b.(*PutRequest)
-		return ok && bytes.Equal(ar.Key, br.Key) && bytes.Equal(ar.Value, br.Value)
+		return ok && ar.Durable == br.Durable && bytes.Equal(ar.Key, br.Key) && bytes.Equal(ar.Value, br.Value)
 	case *GetRequest:
 		br, ok := b.(*GetRequest)
 		return ok && bytes.Equal(ar.Key, br.Key)
 	case *DeleteRequest:
 		br, ok := b.(*DeleteRequest)
-		return ok && bytes.Equal(ar.Key, br.Key)
+		return ok && ar.Durable == br.Durable && bytes.Equal(ar.Key, br.Key)
 	case *BatchRequest:
 		br, ok := b.(*BatchRequest)
-		if !ok || len(ar.Entries) != len(br.Entries) {
+		if !ok || ar.Durable != br.Durable || len(ar.Entries) != len(br.Entries) {
 			return false
 		}
 		for i := range ar.Entries {

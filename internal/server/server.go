@@ -390,7 +390,13 @@ func (s *Server) dispatch(conn net.Conn, req wire.Request) error {
 func (s *Server) dispatchOnce(conn net.Conn, req wire.Request) (wire.Status, error) {
 	switch r := req.(type) {
 	case *wire.PutRequest:
-		if err := s.db.Put(r.Key, r.Value); err != nil {
+		var err error
+		if r.Durable {
+			err = s.db.PutSync(r.Key, r.Value)
+		} else {
+			err = s.db.Put(r.Key, r.Value)
+		}
+		if err != nil {
 			return s.writeEngineErr(conn, err)
 		}
 		return wire.StatusOK, s.writeFrame(conn, uint8(wire.StatusOK), nil)
@@ -411,7 +417,13 @@ func (s *Server) dispatchOnce(conn net.Conn, req wire.Request) (wire.Status, err
 
 	case *wire.DeleteRequest:
 		// Delete is idempotent in the engine; missing keys are OK.
-		if err := s.db.Delete(r.Key); err != nil {
+		var err error
+		if r.Durable {
+			err = s.db.DeleteSync(r.Key)
+		} else {
+			err = s.db.Delete(r.Key)
+		}
+		if err != nil {
 			return s.writeEngineErr(conn, err)
 		}
 		return wire.StatusOK, s.writeFrame(conn, uint8(wire.StatusOK), nil)
@@ -421,7 +433,13 @@ func (s *Server) dispatchOnce(conn net.Conn, req wire.Request) (wire.Status, err
 		for i, e := range r.Entries {
 			entries[i] = engine.BatchEntry{Key: e.Key, Value: e.Value, Delete: e.Delete}
 		}
-		if err := s.db.BatchPut(entries); err != nil {
+		var err error
+		if r.Durable {
+			err = s.db.BatchPutSync(entries)
+		} else {
+			err = s.db.BatchPut(entries)
+		}
+		if err != nil {
 			return s.writeEngineErr(conn, err)
 		}
 		return wire.StatusOK, s.writeFrame(conn, uint8(wire.StatusOK), nil)
@@ -553,6 +571,13 @@ func (s *Server) writeEngineErr(conn net.Conn, err error) (wire.Status, error) {
 
 func classifyEngineErr(err error) (wire.Status, string) {
 	switch {
+	case errors.Is(err, engine.ErrDurabilityUncertain):
+		// The record was appended and made visible, but the explicit
+		// durability barrier the client asked for did not confirm. The
+		// distinct status lets the client treat the durable outcome as
+		// unknown instead of retrying blindly or accepting a false
+		// success. Only ever produced for FlagDurable requests.
+		return wire.StatusDurabilityUncertain, err.Error()
 	case errors.Is(err, engine.ErrKeyNotFound):
 		return wire.StatusNotFound, ""
 	case errors.Is(err, engine.ErrDBClosed):

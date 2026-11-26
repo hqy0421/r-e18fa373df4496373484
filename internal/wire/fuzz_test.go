@@ -15,11 +15,16 @@ func FuzzDecodeRequest(f *testing.F) {
 	// from interesting structures rather than random noise.
 	seeds := []Request{
 		&PutRequest{Key: []byte("k"), Value: []byte("v")},
+		&PutRequest{Durable: true, Key: []byte("d"), Value: []byte("v")},
 		&GetRequest{Key: []byte("k")},
 		&DeleteRequest{Key: []byte("k")},
+		&DeleteRequest{Durable: true, Key: []byte("d")},
 		&BatchRequest{Entries: []BatchEntry{
 			{Key: []byte("a"), Value: []byte("1")},
 			{Key: []byte("b"), Delete: true},
+		}},
+		&BatchRequest{Durable: true, Entries: []BatchEntry{
+			{Key: []byte("d"), Value: []byte("1")},
 		}},
 		&ReadKeyRangeRequest{Start: []byte("a"), End: []byte("z")},
 		&PingRequest{},

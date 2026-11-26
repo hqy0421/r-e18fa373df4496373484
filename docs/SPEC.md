@@ -71,6 +71,21 @@ Precise semantics for each operation. Where the assessment is ambiguous, we
   - `SyncOnPut=true`: returns only after `fsync` (on Darwin, `F_FULLFSYNC`).
   - `SyncOnPut=false` (default): returns after kernel page-cache write. May be
     lost on host crash.
+- **Per-write durable confirmation (`PutSync`).** Independently of the global
+  `SyncOnPut` mode, a caller may require a durable confirmation for this one
+  write via `PutSync(key, value)`. The write reports success only after the
+  segment holding its record has synced successfully. This lets one service
+  serve both page-cache-only cache traffic and must-persist config traffic
+  without forcing every write through an fsync: ordinary `Put` calls keep the
+  engine's default confirmation semantics, and a burst containing no durable
+  request triggers no additional sync. When the sync fails **after** the record
+  was appended, flushed, and published to the keydir, the call returns
+  `ErrDurabilityUncertain` — the write is visible (its semantics are "durable
+  result unknown", not "write rejected"), but the caller must not treat it as
+  confirmed durable. A burst that mixes durable and default requests shares a
+  single group-commit sync; on barrier failure only the durable requesters
+  receive `ErrDurabilityUncertain`, while default requesters keep their
+  page-cache confirmation. See §9.
 
 ### 4.2 `Read(key) → (value, error)`
 
@@ -130,6 +145,13 @@ rather than a key+value pair. See §7.1 for the exhaustive record table.
 - Mixed PUT + DELETE in the same batch is allowed via the inner `op_flag` byte
   (0 = PUT, 1 = TOMBSTONE).
 - Single fsync at the end of the batch in sync mode (group commit).
+- **Per-write durable confirmation (`BatchPutSync`).** As with `PutSync`
+  (§4.1), the whole fat record may request a durable confirmation for this one
+  call regardless of the global `SyncOnPut` mode. Success is reported only
+  after the segment holding the fat record syncs; a post-append sync failure
+  returns `ErrDurabilityUncertain` (the batch's keydir effects are already
+  visible, so this is unknown durability, never a false success or a rollback
+  claim). A batch of purely default entries on an async engine adds no sync.
 - Per-entry validation up front: empty key, oversize key, oversize value,
   or a batch whose encoded size exceeds `Options.MaxBatchEncodedSize` /
   whose entry count exceeds `maxBatchEntries` all fail the entire call
@@ -153,6 +175,11 @@ rather than a key+value pair. See §7.1 for the exhaustive record table.
 - Appends a tombstone record. Idempotent.
 - Returns `nil` even if the key did not exist (no read-before-delete).
 - Tombstones are reclaimed by compaction (§7.3) after a grace period.
+- `DeleteSync(key)` is the durable-confirmation variant: the tombstone reports
+  success only after its segment syncs, and a post-append sync failure returns
+  `ErrDurabilityUncertain`. The tombstone is nevertheless published to the
+  keydir before the barrier, so the delete remains visible even when its
+  durability is unconfirmed. Semantics mirror `PutSync` (§4.1).
 
 ## 5. Non-functional requirements
 
@@ -393,6 +420,8 @@ What we promise under each failure mode:
 | Keydir exceeds RAM                                          | Engine OOMs. Bitcask trade-off; documented. Mitigation in §10.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                               |
 | Process crashes mid-compaction                              | Old segments still present, new segment partially written. Manifest still points to old set. On restart, the partial new segment is detected and deleted.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    |
 | Host crash after manifest rename but before directory fsync | The new MANIFEST is in the directory entry but its visibility is not guaranteed to survive a crash. The engine reports `ErrManifestPublishedButUncertain` from `writeManifest`. During rotation, the engine then enters a fatal write-disabled state (`ErrWritesDisabled` on subsequent `Put` / `Delete` / `BatchPut`) and preserves the new segment file on disk without installing it as the active segment. Reads continue to serve from prior sealed segments. The operator restarts; `Open`'s `sweepOrphans` reconciles whichever side of the rename survived. During compaction the in-memory view advances to the post-compaction state but both old and new segment files are preserved on disk for the same reason. |
+| `fsync` fails after a durability-requested write (`PutSync` / `DeleteSync` / `BatchPutSync`) was appended and flushed | The record is in the page cache and published to the keydir, so it remains visible to readers; only the durability barrier failed. The durable requester receives `ErrDurabilityUncertain` (over the wire: status `DURABILITY_UNCERTAIN`, `0x06`), never a false success. Default-confirmation requests sharing the same group-commit burst keep their nil result — their contract is page-cache visibility, which was met — so cache traffic is not poisoned by a durable peer's barrier failure. A later host crash may or may not retain the record; the caller must retry or reconcile explicitly. |
+| `fsync` fails while a durability-requested write drives segment rotation | If the failure leaves the manifest publish uncertain, the engine enters its sticky write-disabled state; the durable request gets `ErrDurabilityUncertain` wrapping `ErrWritesDisabled` (or `ErrManifestPublishedButUncertain`), while non-durable requests continue to receive plain `ErrWritesDisabled`. |
 
 ## 10. Assumptions
 

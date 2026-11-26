@@ -16,10 +16,10 @@
 //
 // Opcodes (request tags):
 //
-//	0x01 PUT             u32 klen | key | u32 vlen | val
+//	0x01 PUT             u8 flags | u32 klen | key | u32 vlen | val
 //	0x02 GET             u32 klen | key
-//	0x03 DELETE          u32 klen | key
-//	0x04 BATCH           u32 count | entry*       (count 1..MaxBatchEntries)
+//	0x03 DELETE          u8 flags | u32 klen | key
+//	0x04 BATCH           u8 flags | u32 count | entry*       (count 1..MaxBatchEntries)
 //	                     entry = u8 op | u32 klen | key | u32 vlen | val
 //	                       op: 0x00 put, 0x01 delete
 //	                       vlen MUST be 0 when op=delete (so every entry is
@@ -30,6 +30,15 @@
 //	0x06 PING            (empty body)
 //	0x07 STATS           (empty body)
 //
+// The leading u8 flags on PUT/DELETE/BATCH carries per-request options.
+// Only bit 0 is defined (FlagDurable); every other bit MUST be zero or the
+// request is rejected as BAD_REQUEST. FlagDurable=1 asks the server for a
+// durable confirmation: the write is acknowledged only after the segment
+// holding its record has been synced. FlagDurable=0 keeps the engine's
+// configured default confirmation semantics. The byte is versioned space —
+// older servers that predate flags will reject unknown bodies rather than
+// silently ignoring a durability request.
+//
 // Statuses (response tags):
 //
 //	0x00 OK
@@ -38,6 +47,12 @@
 //	0x03 INTERNAL
 //	0x04 CLOSED
 //	0x05 OVERLOAD
+//	0x06 DURABILITY_UNCERTAIN
+//
+// DURABILITY_UNCERTAIN is specific to FlagDurable writes: the record was
+// appended and made visible, but the sync that was supposed to confirm its
+// durability failed, so the durable result is unknown. It is never returned
+// for a request that did not set FlagDurable.
 //
 // Non-OK responses carry an error envelope as their body:
 //
@@ -103,6 +118,20 @@ const (
 	// RangeEndSentinel, which still allows ~4 billion pairs per page —
 	// well above any realistic page that fits inside MaxFramePayload.
 	RangeEndSentinel uint32 = 0xFFFFFFFF
+
+	// FlagDurable is bit 0 of the u8 flags prefix on PUT/DELETE/BATCH
+	// requests. When set, the client asks for a per-write durable
+	// confirmation: success is reported only after the segment holding
+	// the record has been synced. A failed sync after a successful append
+	// comes back as StatusDurabilityUncertain rather than OK, so the
+	// client never mistakes an unconfirmed write for a durable one.
+	FlagDurable uint8 = 0x01
+
+	// flagMask is the set of all defined flag bits. A request carrying
+	// any bit outside the mask is rejected as BAD_REQUEST: silently
+	// ignoring an unsupported flag would let a newer client believe it
+	// contracted semantics an older server does not implement.
+	flagMask uint8 = FlagDurable
 )
 
 // Op is a request opcode.
@@ -144,12 +173,13 @@ func (o Op) String() string {
 type Status uint8
 
 const (
-	StatusOK         Status = 0x00
-	StatusNotFound   Status = 0x01
-	StatusBadRequest Status = 0x02
-	StatusInternal   Status = 0x03
-	StatusClosed     Status = 0x04
-	StatusOverload   Status = 0x05
+	StatusOK                  Status = 0x00
+	StatusNotFound            Status = 0x01
+	StatusBadRequest          Status = 0x02
+	StatusInternal            Status = 0x03
+	StatusClosed              Status = 0x04
+	StatusOverload            Status = 0x05
+	StatusDurabilityUncertain Status = 0x06
 )
 
 // String returns a stable name for the status.
@@ -167,6 +197,8 @@ func (s Status) String() string {
 		return "CLOSED"
 	case StatusOverload:
 		return "OVERLOAD"
+	case StatusDurabilityUncertain:
+		return "DURABILITY_UNCERTAIN"
 	default:
 		return "UNKNOWN"
 	}
